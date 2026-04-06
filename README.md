@@ -1,3 +1,4 @@
+## Duong Quang Dong - 2A20260045
 # AI Thực Chiến — Chương Trình Đào Tạo
 
 **Tổ chức:** VinUniversity  

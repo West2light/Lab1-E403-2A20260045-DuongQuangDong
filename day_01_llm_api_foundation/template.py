@@ -12,6 +12,7 @@ Instructions:
 import os
 import time
 from typing import Any, Callable
+from openai import OpenAI
 
 # ---------------------------------------------------------------------------
 # Estimated costs per 1K OUTPUT tokens (USD) — update if pricing changes
@@ -25,13 +26,63 @@ OPENAI_MODEL = "gpt-4o"
 OPENAI_MINI_MODEL = "gpt-4o-mini"
 
 
+def _get_api_key() -> str | None:
+    """Get API key from environment, or load it from common .env locations."""
+    env_key = os.getenv("OPENAI_API_KEY")
+    if env_key:
+        return env_key
+
+    candidate_env_paths = [
+        os.path.join(os.path.dirname(__file__), ".env"),
+        os.path.join(os.getcwd(), ".env"),
+        os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env"),
+    ]
+
+    for env_path in candidate_env_paths:
+        if not os.path.exists(env_path):
+            continue
+
+        with open(env_path, "r", encoding="utf-8") as f:
+            for raw_line in f:
+                line = raw_line.strip().lstrip("\ufeff")
+                if not line or line.startswith("#"):
+                    continue
+
+                if line.startswith("export "):
+                    line = line[len("export ") :].strip()
+
+                if "=" not in line:
+                    continue
+
+                key, value = line.split("=", 1)
+                if key.strip() != "OPENAI_API_KEY":
+                    continue
+
+                clean_value = value.strip().strip('"').strip("'")
+                if clean_value:
+                    os.environ["OPENAI_API_KEY"] = clean_value
+                    return clean_value
+
+    return None
+
+
+def _create_client() -> OpenAI:
+    api_key = _get_api_key()
+    try:
+        return OpenAI(api_key=api_key)
+    except Exception as exc:
+        raise RuntimeError(
+            "Missing OPENAI_API_KEY. Add it to environment variables or set OPENAI_API_KEY in .env (same folder as template.py)."
+        ) from exc
+
+
 # ---------------------------------------------------------------------------
 # Task 1 — Call GPT-4o
 # ---------------------------------------------------------------------------
 def call_openai(
     prompt: str,
     model: str = OPENAI_MODEL,
-    temperature: float = 0.7,
+    temperature: float = 0.2,
     top_p: float = 0.9,
     max_tokens: int = 256,
 ) -> tuple[str, float]:
@@ -52,9 +103,18 @@ def call_openai(
         from openai import OpenAI
         client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
     """
-    # TODO: import OpenAI, create client, call chat.completions.create,
-    #       measure start/end time, return (response_text, latency)
-    raise NotImplementedError("Implement call_openai")
+    client = _create_client()
+    start_time = time.time()
+    response = client.chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=temperature,
+        top_p=top_p,
+        max_tokens=max_tokens,
+    )
+    latency = float(time.time() - start_time)
+    text = (response.choices[0].message.content or "").strip()
+    return text, latency
 
 
 # ---------------------------------------------------------------------------
@@ -82,8 +142,13 @@ def call_openai_mini(
     Hint:
         Reuse call_openai() by passing model=OPENAI_MINI_MODEL.
     """
-    # TODO: call call_openai with model=OPENAI_MINI_MODEL
-    raise NotImplementedError("Implement call_openai_mini")
+    return call_openai(
+        prompt=prompt,
+        model=OPENAI_MINI_MODEL,
+        temperature=temperature,
+        top_p=top_p,
+        max_tokens=max_tokens,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -109,8 +174,18 @@ def compare_models(prompt: str) -> dict:
         Cost estimate = (len(response.split()) / 0.75) / 1000 * COST_PER_1K_OUTPUT_TOKENS["gpt-4o"]
         (0.75 words ≈ 1 token is a rough approximation)
     """
-    # TODO: call call_openai and call_openai_mini, assemble and return the dict
-    raise NotImplementedError("Implement compare_models")
+    gpt4o_response, gpt4o_latency = call_openai(prompt)
+    mini_response, mini_latency = call_openai_mini(prompt)
+    estimated_tokens = len(gpt4o_response.split()) / 0.75
+    gpt4o_cost_estimate = (estimated_tokens / 1000) * COST_PER_1K_OUTPUT_TOKENS["gpt-4o"]
+
+    return {
+        "gpt4o_response": gpt4o_response,
+        "mini_response": mini_response,
+        "gpt4o_latency": gpt4o_latency,
+        "mini_latency": mini_latency,
+        "gpt4o_cost_estimate": gpt4o_cost_estimate,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -134,8 +209,37 @@ def streaming_chatbot() -> None:
         - After each turn, append the assistant reply to history.
         - Trim history to the last 3 turns: history = history[-3:]
     """
-    # TODO: enter while-loop, read user input, stream response, maintain history
-    raise NotImplementedError("Implement streaming_chatbot")
+    client = _create_client()
+    history: list[dict[str, str]] = []
+
+    while True:
+        user_input = input("You: ").strip()
+        if user_input.lower() in {"quit", "exit"}:
+            print("Exiting chatbot.")
+            break
+
+        history.append({"role": "user", "content": user_input})
+        messages = history[-6:]
+
+        stream = client.chat.completions.create(
+            model=OPENAI_MODEL,
+            messages=messages,
+            temperature=0.7,
+            top_p=0.9,
+            max_tokens=256,
+            stream=True,
+        )
+
+        print("Assistant: ", end="", flush=True)
+        assistant_reply = ""
+        for chunk in stream:
+            delta = chunk.choices[0].delta.content or ""
+            assistant_reply += delta
+            print(delta, end="", flush=True)
+        print()
+
+        history.append({"role": "assistant", "content": assistant_reply})
+        history = history[-6:]
 
 
 # ---------------------------------------------------------------------------
@@ -161,8 +265,13 @@ def retry_with_backoff(
     Raises:
         The last exception raised by fn() after all retries are exhausted.
     """
-    # TODO: implement retry loop with exponential backoff
-    raise NotImplementedError("Implement retry_with_backoff")
+    for attempt in range(max_retries + 1):
+        try:
+            return fn()
+        except Exception:
+            if attempt == max_retries:
+                raise
+            time.sleep(base_delay * (2**attempt))
 
 
 # ---------------------------------------------------------------------------
@@ -179,8 +288,12 @@ def batch_compare(prompts: list[str]) -> list[dict]:
         List of dicts, each being the compare_models result with an extra
         key "prompt" containing the original prompt string.
     """
-    # TODO: iterate over prompts, call compare_models, add "prompt" key
-    raise NotImplementedError("Implement batch_compare")
+    results: list[dict] = []
+    for prompt in prompts:
+        item = compare_models(prompt)
+        item["prompt"] = prompt
+        results.append(item)
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -200,8 +313,33 @@ def format_comparison_table(results: list[dict]) -> str:
     Hint:
         Truncate long text to 40 characters for readability.
     """
-    # TODO: build and return a formatted table string
-    raise NotImplementedError("Implement format_comparison_table")
+    headers = [
+        "Prompt",
+        "GPT-4o Response",
+        "Mini Response",
+        "GPT-4o Latency",
+        "Mini Latency",
+    ]
+
+    def truncate(text: str, max_len: int = 40) -> str:
+        if len(text) <= max_len:
+            return text
+        return text[: max_len - 3] + "..."
+
+    lines = [" | ".join(headers), "-" * 120]
+    for item in results:
+        prompt = truncate(str(item.get("prompt", "")))
+        gpt4o_response = truncate(str(item.get("gpt4o_response", "")))
+        mini_response = truncate(str(item.get("mini_response", "")))
+        gpt4o_latency = f"{float(item.get('gpt4o_latency', 0.0)):.3f}s"
+        mini_latency = f"{float(item.get('mini_latency', 0.0)):.3f}s"
+        lines.append(
+            " | ".join(
+                [prompt, gpt4o_response, mini_response, gpt4o_latency, mini_latency]
+            )
+        )
+
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
